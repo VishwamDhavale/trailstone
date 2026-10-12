@@ -1210,8 +1210,11 @@ function flags(argv) {
 }
 function need(r) { const rows = load(r); if (!rows) { console.error(`no ${LEDGER} here — run: node ${basename(SELF)} init`); process.exit(2); } return rows; }
 function setStatus(r, rows, id, status) {
-  const row = rows.find((x) => x.id === id && x.status === "proposed");
+  // A proposal merged on origin is already in force (load drops its status in memory); ratify
+  // still writes that into the file, which otherwise keeps saying "proposed".
+  const row = rows.find((x) => x.id === id && (x.status === "proposed" || x._merged));
   if (!row) { console.error(`no proposed decision ${id}`); process.exit(2); }
+  if (row._merged && status) { console.error(`${id} is already in force (merged on the default branch) — reverse it instead: reverse ${id} "<new>" --why "<why>"`); process.exit(2); }
   if (row._from) { console.error(`${id} is in the ledger on ${row._from}, not this branch's — ${status || "ratify"} it there (git checkout ${row._from}).`); process.exit(2); }
   if (status) row.status = status; else delete row.status;
   row.by = `${row.by.replace(/ \(captured\)$/, "")}, ${status || "ratified"} by ${who(r)}`;
