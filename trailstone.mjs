@@ -14,7 +14,7 @@
 //
 // One script, five surfaces:
 //   init [--goal] | goal | decide | reverse | list | proposed | ratify | reject | validate | governing
-//   stale          the pre-push guard (exit 1 when stale files exist)
+//   stale          the guard (exit 1 when stale files exist); --pre-push checks the refs being pushed
 //   stats          how often the stale warning fired, and how it resolved (precision)
 //   hook           Claude Code hook dispatch (SessionStart, UserPromptSubmit, PreToolUse, and
 //                  Stop — which asks the agent, once, to record what the turn decided as
@@ -40,8 +40,8 @@
 // single-quoted scalars are NOT understood — a hand-edit using them is skipped, not
 // read. Upgrade path: `yaml` from npm if the ledger ever needs real YAML.
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, chmodSync, rmSync, realpathSync, readdirSync, symlinkSync, statSync } from "node:fs";
-import { join, dirname, relative, isAbsolute, matchesGlob, basename } from "node:path";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, chmodSync, rmSync, realpathSync, readdirSync, symlinkSync, statSync, mkdtempSync } from "node:fs";
+import { join, dirname, relative, isAbsolute, matchesGlob, basename, extname } from "node:path";
 // path.matchesGlob landed in node 20.17 / 22.5. Below that it is undefined, the try/catch
 // in matches() swallows the TypeError, and every glob scope silently governs NOTHING —
 // a precision tool failing quiet, which is the one failure we refuse. Detect it, and say so
@@ -51,6 +51,7 @@ import { homedir, tmpdir, userInfo } from "node:os";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomBytes, createHash } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isatty } from "node:tty";
 
 // Single source of truth is package.json (shipped beside this file); the literal is the
 // fallback for a bare copy of the script, and --selfcheck asserts the two never drift.
@@ -105,7 +106,9 @@ function ensureMergeUnion(r) {
 // ── git ───────────────────────────────────────────────────────────────────────
 // stderr ignored: every caller already treats a failure as "no answer", and a raw git error
 // leaking to a user's terminal (running outside a repo, say) reads as a crash in trailstone.
-const git = (args, cwd) => execFileSync("git", args, { cwd, encoding: "utf8", timeout: 20000, maxBuffer: 256 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] }).trim();
+// quotepath off: by default git prints "src/caf\\303\\251.ts" (quoted, escaped) for a non-ASCII name, which
+// matched no scope, so those files were never flagged. (A name holding a quote or backslash still is.)
+const git = (args, cwd, timeout = 20000) => execFileSync("git", ["-c", "core.quotepath=false", ...args], { cwd, encoding: "utf8", timeout, maxBuffer: 256 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] }).trim();
 // Repo-relative paths are ALWAYS forward-slashed, because that is what git emits
 // (`ls-files`, `rev-parse --show-toplevel`) and what scopes in the ledger are written with.
 // node's relative() returns backslashes on Windows, so without this a scope of "src/auth/"
@@ -144,30 +147,35 @@ function lastCommitEpoch(cwd, file) {
 // newest-first, so the first time a path appears is its last commit.
 // ponytail: --name-only omits merge commits' files; a path touched only by a merge reads as
 // unknown and is skipped (missed flag, never a false one). Widen with -m if that ever bites.
-function lastCommitMap(cwd) {
+// null = git could not answer (failed, timed out): the guard must not read that as "nothing is stale".
+function lastCommitMap(cwd, rev = "HEAD", timeout) {
   const m = new Map();
   try {
     let at = null;
-    for (const line of git(["log", "--format=%ct", "--name-only"], cwd).split("\n")) {
+    for (const line of git(["log", "--format=%ct", "--name-only", rev, "--"], cwd, timeout).split("\n")) {
       if (!line) continue;
       if (/^\d+$/.test(line)) { at = Number(line); continue; }
       if (at != null && !m.has(line)) m.set(line, at);
     }
-  } catch {}
+  } catch { return tryGitIn(cwd)(["rev-parse", "-q", "--verify", rev]) ? null : m; } // no commits yet: nothing to read, not a failure
   return m;
 }
 function dirtyFiles(cwd) {
-  try { // untrimmed: porcelain lines start with a status column that may be a space
-    const out = execFileSync("git", ["status", "--porcelain", "--untracked-files=no"], { cwd, encoding: "utf8", timeout: 10000 });
-    return new Set(out.split("\n").filter(Boolean).map((l) => l.slice(3).replace(/^.* -> /, "")));
+  try { // untrimmed: porcelain entries start with a status column that may be a space; -z: names arrive unquoted
+    const out = execFileSync("git", ["status", "--porcelain", "-z", "--untracked-files=no"], { cwd, encoding: "utf8", timeout: 10000 }).split("\0");
+    const files = new Set();
+    for (let i = 0; i < out.length; i++) if (out[i]) { files.add(out[i].slice(3)); if (/^(?:[RC]|.[RC])/.test(out[i])) i++; } // a rename's old name follows as its own entry
+    return files;
   } catch { return new Set(); }
 }
 // A shallow clone (actions/checkout's default, depth 1) makes every file's last commit the tip,
 // so every file reads "touched after the reversal" and `stale` said "clean" over real stale files.
 const isShallow = (cwd) => { try { return git(["rev-parse", "--is-shallow-repository"], cwd) === "true"; } catch { return false; } };
-function trackedFiles(cwd) {
-  try { return git(["ls-files"], cwd).split("\n").filter(Boolean); } catch { return []; }
+function listFiles(cwd, rev) { // null when git could not answer (see lastCommitMap)
+  try { return git(rev ? ["ls-tree", "-r", "--name-only", "--full-tree", rev] : ["ls-files"], cwd).split("\n").filter(Boolean); }
+  catch { return rev && !tryGitIn(cwd)(["rev-parse", "-q", "--verify", rev]) ? [] : null; }
 }
+const trackedFiles = (cwd) => listFiles(cwd) || [];
 
 // ── yaml (just our subset: a list of flat mappings; scalars are strings) ───────
 // Every row starts and ends on a line no other row has (`- id:` first, `at:` last). merge=union does
@@ -253,11 +261,13 @@ const tryGitIn = (r) => (a) => { try { return git(a, r); } catch { return ""; } 
 const defaultBranch = (r) => { const t = tryGitIn(r);
   return [t(["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"]).replace(/^origin\//, ""), t(["config", "init.defaultBranch"]), "main", "master"]
     .filter(Boolean).find((b) => t(["rev-parse", "-q", "--verify", `refs/heads/${b}`]) || t(["rev-parse", "-q", "--verify", `refs/remotes/origin/${b}`])); };
-function defaultLedger(r) {
-  if (_def.has(r)) return _def.get(r);
+// `all`: also the local default branch when it IS checked out (the caller is reading another commit).
+function defaultLedger(r, all = false) {
+  const key = `${r}\u0000${all}`;
+  if (_def.has(key)) return _def.get(key);
   const t = tryGitIn(r), cur = t(["symbolic-ref", "-q", "--short", "HEAD"]), b = defaultBranch(r);
   const rows = [], have = new Set(); rows.bad = []; rows.merged = new Set(); let label = null;
-  for (const ref of b ? [b !== cur && `refs/heads/${b}`, `refs/remotes/origin/${b}`].filter(Boolean) : []) {
+  for (const ref of b ? [(all || b !== cur) && `refs/heads/${b}`, `refs/remotes/origin/${b}`].filter(Boolean) : []) {
     const text = t(["show", `${ref}:${LEDGER_REL}`]); if (!text) continue;
     const name = ref.replace(/^refs\/(heads|remotes)\//, ""), p = yamlParse(text); label ??= name;
     if (ref.startsWith("refs/remotes/")) for (const row of p) rows.merged.add(row.id);
@@ -265,7 +275,7 @@ function defaultLedger(r) {
     rows.bad.push(...p.bad.map((n) => `${name}:${LEDGER_REL}:${n}`));
   }
   const out = rows.length ? { ref: label, rows } : null;
-  _def.set(r, out); return out;
+  _def.set(key, out); return out;
 }
 // Separate clones (cloud agents, a teammate's machine): a reversal pushed to origin reaches a clone
 // only through a fetch, and nothing fetched (reversal-midwork, clone variant). Refresh origin's copy of
@@ -285,15 +295,19 @@ function refreshDefault(r, wait) {
     const env = { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never", GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND || "ssh -o BatchMode=yes" };
     if (wait) spawnSync("git", args, { cwd: r, env, timeout: 5000, stdio: "ignore" });
     else spawn("git", args, { cwd: r, env, detached: true, stdio: "ignore" }).unref();
-    _def.delete(r);
+    _def.clear();
   } catch {}
 }
-export function load(r) {
-  const pub = join(r, LEDGER), priv = privatePath(r), dl = defaultLedger(r);
-  const hasPub = existsSync(pub), hasPriv = existsSync(priv);
+// at = a commit: the ledger as THAT commit carries it, for a pushed branch that is not checked out (a
+// gitignored ledger is in no commit, so there the working copy is the only one).
+export function load(r, { at = null } = {}) {
+  if (at && ledgerIgnored(r)) at = null;
+  const pub = join(r, LEDGER), priv = privatePath(r), dl = defaultLedger(r, !!at);
+  const text = at ? tryGitIn(r)(["show", `${at}:${LEDGER_REL}`]) : null;
+  const hasPub = at ? !!text : existsSync(pub), hasPriv = existsSync(priv);
   if (!hasPub && !hasPriv && !dl) return null;
-  const rows = hasPub ? yamlParse(readFileSync(pub, "utf8")) : [];
-  rows.bad = (rows.bad || []).map((n) => `${LEDGER_REL}:${n}`); // "file:line", ready to print
+  const rows = hasPub ? yamlParse(text ?? readFileSync(pub, "utf8")) : [];
+  rows.bad = (rows.bad || []).map((n) => `${at ? `${at.slice(0, 8)}:` : ""}${LEDGER_REL}:${n}`); // "file:line", ready to print
   // Rows only the default branch has are tagged `_from` (never serialized): they bind here, but
   // a write never copies them into this branch's file.
   if (dl) {
@@ -409,7 +423,10 @@ function resolveRef(ref, candidates) {
 // not modified in the working tree, not validated since. Latest reversal wins.
 // withDirty: also files with uncommitted changes (marked dirty) — what they would be if committed
 // as-is is "addressed", and nothing says they were (the Stop check for shell edits uses it).
-export function stale(r, rows = load(r), { withDirty = false } = {}) {
+// committed: judge what HEAD holds — uncommitted edits, and a staged delete or rename, clear nothing.
+// at: judge that commit's files and history instead of the checkout. `.blind` on the result = git could
+// not answer, so an empty list means "not checked", never "clean".
+export function stale(r, rows = load(r), { committed = false, withDirty = committed, at: rev = null, timeout } = {}) {
   if (!rows) return [];
   const byId = new Map(rows.map((x) => [x.id, x]));
   // Skip a reversal whose rule was later CHANGED: it printed "now: <a rule that no longer holds>" beside
@@ -421,8 +438,9 @@ export function stale(r, rows = load(r), { withDirty = false } = {}) {
   const reversals = binding.filter((x) => x.supersedes && byId.has(x.supersedes) && !changed(x));
   if (!reversals.length) return [];
   const validations = rows.filter((x) => x.kind === "validation");
-  const files = trackedFiles(r), dirty = dirtyFiles(r), out = new Map();
-  const commitAt = lastCommitMap(r); // one git process, not one per file
+  const files = listFiles(r, rev || (committed ? "HEAD" : null)), dirty = rev ? new Set() : dirtyFiles(r), out = new Map();
+  const commitAt = lastCommitMap(r, rev || "HEAD", timeout); // one git process, not one per file
+  if (!files || !commitAt) return Object.assign([], { blind: true });
   const epoch = (iso) => Math.floor(Date.parse(iso) / 1000);
   for (const d of reversals) {
     const old = byId.get(d.supersedes);
@@ -599,7 +617,8 @@ const line = (d) => `  - ${d.decision}${d.because ? ` [${d.because}]` : ""}${sco
 // no file in hand the prompt hook used to repeat every proposal on every prompt until a person
 // ratified it — a nag that grows with each agent turn (dogfood, 2026-10-10: 3-4 on every prompt).
 const sessionProposals = (rows) => { const p = proposed(rows); return p.length ? "\n\n" + renderRelevant({ decisions: [], proposed: p.slice(0, 5) }, "") + (p.length > 5 ? `\n  …and ${p.length - 5} more — \`list\` shows them` : "") : ""; };
-const sessionStale = (st) => st.length ? renderStale(st) : "Stale check ran at session start: clean — no file rests on a reversed decision.";
+const NOT_CHECKED = "git could not read this repo's file history (it failed or timed out), so staleness was NOT checked. This is not \"clean\".";
+const sessionStale = (st) => st.blind ? NOT_CHECKED : st.length ? renderStale(st) : "Stale check ran at session start: clean — no file rests on a reversed decision.";
 const sessionConflicts = (rows) => { const c = conflicts(rows); return c.length ? "\n\n" + renderConflicts(c) : ""; };
 function renderStale(list) {
   if (!list.length) return "";
@@ -1377,10 +1396,10 @@ async function main(argv) {
       // flagged by two different reversals, so counting file names both double-counts and hides
       // the fact that one cause was cleared while another still stands.
       const key = (x) => `${x.file}\u0000${x.replacedById}`;
-      const before = stale(r);
+      const before = stale(r, load(r), { committed: true }); // as the guard counts them
       const priv = !!(rows.find((x) => x.id === id) || {})._private; // a private decision's validation stays private
       const row = append(r, { kind: "validation", id: newId("v"), at: new Date().toISOString(), by: who(r), decisionId: id, scope, ...(f.wrong ? { wrong: true } : {}) }, priv);
-      const after = stale(r), afterKeys = new Set(after.map(key));
+      const after = stale(r, load(r), { committed: true }), afterKeys = new Set(after.map(key));
       const cleared = [...new Set(before.filter((x) => !afterKeys.has(key(x))).map((x) => x.file))];
       const left = [...new Set(after.map((x) => x.file))];
       console.log(`${row.id}: re-checked against ${id}${scope.length ? ` for ${scope.join(", ")}` : ""} — ${f.wrong ? "FALSE POSITIVE (never rested on it)." : "holds."}`);
@@ -1414,32 +1433,10 @@ async function main(argv) {
         } catch {} // not tracked → good, the normal case
       }
       refreshDefault(r, true); // the guard is where a reversal someone else pushed must not be missed
-      const st = guard(r);
-      // "clean" must mean "I checked and nothing is stale", never "I had nothing to check".
-      // With no ledger this printed "clean" and exited 0 — so a CI gate (`trailstone stale`) on a
-      // repo whose ledger was never committed goes green forever, gating nothing, silently.
-      // Still exit 0: a repo that never opted in must never be blocked. Just don't call it clean.
-      if (!load(r)) { console.log(`no ledger here (${LEDGER} not found) — nothing to gate. This is NOT "clean": if you expected decisions, the ledger was never committed, or you are in the wrong directory.`); return; }
-      // A line the parser could not read may be a decision it dropped — and a dropped decision flags
-      // nothing. Say where, and do not let it pass as clean.
-      const unread = load(r).bad;
-      if (unread.length) {
-        console.error(`trailstone: could not read ${unread.length} ledger line(s) — a decision there is ignored, so its files are not checked:\n${unread.slice(0, 10).map((x) => `  ${x}`).join("\n")}\n  Each entry is "- key: value" with keys indented two spaces; scope is a "- path" list or [a, b].`);
-        if (st.length) console.error(renderStale(st));
-        process.exit(1);
-      }
-      // Two reversals of one decision both in force: whichever the pushed code followed, the ledger
-      // also says the opposite. Exact (same supersedes, different text), so it gates.
-      const cf = conflicts(load(r));
-      if (cf.length) { console.error(renderConflicts(cf)); if (st.length) console.error(renderStale(st)); process.exit(1); }
-      // Same rule — never "clean" about ground we cannot see — but this one fails CLOSED: the repo
-      // opted in and has a reversal to check, and a shallow history hides exactly what it needs.
-      if (!st.length && load(r).some((x) => x.supersedes) && isShallow(r)) {
-        console.error(`trailstone: this is a SHALLOW clone, so every file's last commit looks newer than it is and stale files read as clean. Not answering "clean".\n  Fetch the history:  git fetch --unshallow\n  In GitHub Actions:  actions/checkout with \`fetch-depth: 0\``);
-        process.exit(1);
-      }
-      if (!st.length) { console.log("trailstone: clean."); return; }
-      console.error(renderStale(st)); process.exit(1);
+      const tips = f["pre-push"] ? pushedTips(r) : null;
+      if (tips && !tips.length) { console.log("trailstone: this push publishes no new commits — nothing to check."); return; }
+      for (const at of tips || [null]) if (!gate(r, at)) process.exit(1);
+      return;
     }
     case "stats": return stats(r);
     case "demo": return demo(!!f.keep);
@@ -1463,8 +1460,85 @@ async function main(argv) {
 }
 const rel = repoRel;
 
-// The guard, as a function so the selfcheck can fire the logging path without a subprocess.
-function guard(r) { const st = stale(r, load(r) || []); logFires(r, st, "guard"); return st; }
+// The commits a `git push` publishes, from the "<local ref> <oid> <remote ref> <oid>" lines git writes to a
+// pre-push hook's stdin. null = check the checkout: no lines (an earlier command in the user's hook, git-lfs
+// say, already read them) or a line we cannot read must not pass as "nothing to check". HEAD is null too: the
+// checkout's ledger may hold rows not committed yet. Without this the guard judged whatever was checked
+// out, so `git push origin other-branch` was never checked at all.
+function pushedTips(r) {
+  // isatty, not process.stdin.isTTY: touching process.stdin makes the pipe non-blocking, and a list git had not
+  // finished writing (a long one, a relaying hook) then threw EAGAIN and was never checked.
+  let text = "";
+  try { if (!isatty(0)) text = readFileSync(0, "utf8"); }
+  catch (e) { if (e.code !== "EOF") throw new Error(`trailstone: could not read the refs being pushed (${e.code || e.message}), so this push was NOT checked. \`git push --no-verify\` skips this check.`); } // EOF: Windows, an empty stdin
+  const lines = text.split("\n").filter((l) => l.trim()).map((l) => l.match(/^.* ([0-9a-f]{40,64}) \S+ [0-9a-f]{40,64}\s*$/));
+  if (!lines.length || lines.some((m) => !m)) return [null];
+  const head = tryGitIn(r)(["rev-parse", "-q", "--verify", "HEAD"]), tips = new Set();
+  for (const [, oid] of lines) {
+    if (/^0+$/.test(oid)) continue; // deleting a remote branch
+    const c = tryGitIn(r)(["rev-parse", "-q", "--verify", `${oid}^{commit}`]);
+    if (!c) continue; // a tag on a blob or tree
+    // A commit some remote already has publishes nothing new: judged, every old release tag would read stale,
+    // and so would a release branch cut from origin/main or a --mirror's remote-tracking refs.
+    if (!git(["rev-list", "-n", "1", c, "--not", "--remotes"], r)) continue;
+    tips.add(c === head ? null : c);
+  }
+  return [...tips];
+}
+
+// What the gate flags, logged. A function so the selfcheck can fire the logging path without a subprocess.
+function guard(r, rows = load(r) || [], at = null) { const st = stale(r, rows, { committed: true, at, timeout: 120000 }); logFires(r, st, "guard"); return st; }
+
+// The gate on one commit (null = the checkout). Prints why, returns false when it must not be pushed.
+// It judges COMMITTED content: a push sends the last commit, so an uncommitted edit clears nothing here
+// (it does in a session, where the agent is still working). One unrelated dirty line used to let the
+// stale version through.
+function gate(r, at = null) {
+  const rows = load(r, { at }), name = at ? tryGitIn(r)(["name-rev", "--name-only", "--refs=refs/heads/*", "--no-undefined", at]) || at.slice(0, 8) : "";
+  const no = (...parts) => { console.error([at ? `trailstone: checking ${name}, which this push publishes (it is not checked out here):` : "", ...parts].filter(Boolean).join("\n")); return false; };
+  if (privateInRepo() && listFiles(r, at || "HEAD")?.includes(PRIVATE_REL)) // HEAD too: after `git rm --cached` the index is clean, the commit is not
+    return no(`trailstone: ${name || "HEAD"} has .trailstone/private.yml committed — it holds decisions meant to stay local.\n  Untrack it on that branch and commit:  git rm --cached .trailstone/private.yml\n  An unpushed commit that added it still carries it: drop it from that commit too (git rebase -i).`);
+  // "clean" must mean "I checked and nothing is stale", never "I had nothing to check".
+  // With no ledger this printed "clean" and exited 0 — so a CI gate (`trailstone stale`) on a
+  // repo whose ledger was never committed goes green forever, gating nothing, silently.
+  // Still exit 0: a repo that never opted in must never be blocked. Just don't call it clean.
+  if (!rows) { console.log(`no ledger here (${LEDGER} not found) — nothing to gate. This is NOT "clean": if you expected decisions, the ledger was never committed, or you are in the wrong directory.`); return true; }
+  const st = guard(r, rows, at), dirty = st.filter((x) => x.dirty).length;
+  const flags = renderStale(st) + (dirty ? `\n  ${dirty} of these ha${dirty === 1 ? "s" : "ve"} uncommitted edits: a push sends the last commit, not your working copy — commit the fix.` : "");
+  // A line the parser could not read may be a decision it dropped — and a dropped decision flags
+  // nothing. Say where, and do not let it pass as clean.
+  const unread = rows.bad;
+  if (unread.length)
+    return no(`trailstone: could not read ${unread.length} ledger line(s) — a decision there is ignored, so its files are not checked:\n${unread.slice(0, 10).map((x) => `  ${x}`).join("\n")}\n  Each entry is "- key: value" with keys indented two spaces; scope is a "- path" list or [a, b].`, flags);
+  // Two reversals of one decision both in force: whichever the pushed code followed, the ledger
+  // also says the opposite. Exact (same supersedes, different text), so it gates.
+  const cf = conflicts(rows);
+  if (cf.length) return no(renderConflicts(cf), flags);
+  // Never "clean" about ground we cannot see. These two fail CLOSED: the repo opted in and has a
+  // reversal to check, and a failed git or a shallow history hides exactly what it needs.
+  if (st.blind) return no(`trailstone: ${NOT_CHECKED}\n  Run \`git log --name-only\` to see what fails, then push again. \`git push --no-verify\` skips this check.`);
+  if (!st.length && rows.some((x) => x.supersedes) && isShallow(r))
+    return no(`trailstone: this is a SHALLOW clone, so every file's last commit looks newer than it is and stale files read as clean. Not answering "clean".\n  Fetch the history:  git fetch --unshallow\n  In GitHub Actions:  actions/checkout with \`fetch-depth: 0\``);
+  if (st.length) return no(flags);
+  console.log("trailstone: clean."); return true;
+}
+
+// The pre-push file git will actually run, asked of git: core.hooksPath (husky) moves it, a linked worktree
+// shares the main checkout's, and `--git-dir` is relative to a cwd that may be a subdirectory. Joining
+// .git/hooks by hand wrote a hook git never ran, and doctor called it installed. `own` = git's default
+// hooks directory: anywhere else is the user's (often committed, or shared by every repo), never ours to write.
+function prePush(r) {
+  const [dir, common] = git(["rev-parse", "--path-format=absolute", "--git-path", "hooks", "--git-common-dir"], r).split("\n");
+  // husky 9 points git at its generated .husky/_ shims, which run .husky/pre-push
+  const path = join(/[\\/]\.husky[\\/]_$/.test(dir) ? dirname(dir) : dir, "pre-push");
+  let text = null; try { text = readFileSync(path, "utf8"); } catch {}
+  // git skips a hook without the executable bit (husky's own shim runs its file with sh); a commented-out line runs nothing.
+  const husky = path !== join(dir, "pre-push"), live = (text || "").replace(/^\s*#.*$/gm, "");
+  const exec = process.platform === "win32" || husky || (() => { try { return !!(statSync(path).mode & 0o111); } catch { return false; } })();
+  return { path, text, exec, own: realOf(dir) === realOf(join(common, "hooks")), runs: exec && /trailstone/.test(live) && /\bstale\b/.test(live), refs: /--pre-push\b/.test(live) };
+}
+// A pre-push that is ours and nothing else (this version's or an earlier one's): safe to rewrite or remove.
+const OUR_PRE_PUSH = /^#!\/bin\/sh\nexec "[^"\n]+" "[^"\n]*trailstone[^"\n]*" stale( --pre-push)?\n?$/;
 
 // Did the one moment fire, and was it right? Unique fire = (file, reversal).
 function stats(r) {
@@ -1574,11 +1648,11 @@ function demo(keep) {
 }
 
 // ── report (P3) ──────────────────────────────────────────────────────────────
-// What a user pastes into an issue. `--anon` strips names and paths so it can be
+// What a user pastes into an issue. `--anon` strips names, paths and decision text so it can be
 // shared from a private repo; that is the difference between getting a report and not.
 function report(r, { anon, json }) {
   const rows = load(r) || [], repo = anon ? "repo" : basename(r);
-  const path = (f) => (anon ? `*${f.slice(f.lastIndexOf(".")) || ""}` : f);
+  const path = (f) => (anon ? `*${(extname(f).match(/^\.[A-Za-z0-9]{1,5}$/) || [""])[0]}` : f); // "deploy.acme-merger" has a name for an extension
   const fires = new Map(), bySurface = {};
   for (const x of repoFires(r, rows)) {
     bySurface[x.surface] = (bySurface[x.surface] || 0) + 1;
@@ -1600,7 +1674,8 @@ function report(r, { anon, json }) {
     ledger: { inForce: inForce(rows).length, proposed: proposed(rows).length, reversals: rows.filter((x) => x.supersedes).length, validations: rows.filter((x) => x.kind === "validation").length },
     fires: { total: fires.size, bySurface, ...t, rebased, precision: judged ? Math.round(((t.redone + t.holds) / judged) * 100) : null },
     recent: resolved.slice(-5),
-    stale: stale(r, rows).map((x) => ({ file: path(x.file), was: x.was, now: x.now })),
+    // --anon is for pasting in public: decision text (a --private one too) never goes in it.
+    stale: stale(r, rows).map((x) => ({ file: path(x.file), ...(anon ? {} : { was: x.was, now: x.now }) })),
   };
   if (json) return console.log(JSON.stringify(o, null, 2));
   console.log(`trailstone report — ${o.repo} — ${o.date}`);
@@ -1611,7 +1686,7 @@ function report(r, { anon, json }) {
   console.log(`resolved: redone ${t.redone}, holds ${t.holds}, wrong ${t.wrong}, open ${t.open}${rebased ? ` (${rebased} of the redone cleared only by a rebase/amend)` : ""}`);
   console.log(`precision: ${o.fires.precision == null ? "n/a (no resolved fires yet)" : o.fires.precision + "%"}`);
   if (o.recent.length) console.log("recent:\n" + o.recent.map((x) => `  ${x.at}  ${x.how.padEnd(6)}  ${x.file}`).join("\n"));
-  console.log("stale now: " + (o.stale.length ? "\n" + o.stale.map((x) => `  ${x.file} — was: ${x.was} → now: ${x.now}`).join("\n") : "clean"));
+  console.log("stale now: " + (o.stale.length ? "\n" + o.stale.map((x) => `  ${x.file}${anon ? "" : ` — was: ${x.was} → now: ${x.now}`}`).join("\n") : "clean"));
 }
 
 // Fail-open means a misconfigured hook is SILENT, which looks exactly like "nothing to
@@ -1690,8 +1765,9 @@ function doctor() {
   }
   // Phrase per state: "✗ pre-push guard installed" reads as installed. doctor is the one command
   // whose entire job is telling you the truth about your setup, so its negatives must read negative.
-  const pp = existsSync(join(git(["rev-parse", "--git-dir"], r), "hooks", "pre-push"));
-  say(pp, pp ? "pre-push guard installed" : "NO pre-push guard — nothing blocks a stale push here; run `trailstone install` inside this repo");
+  const pp = prePush(r);
+  say(pp.runs && pp.refs, !pp.runs ? `NO pre-push guard — nothing blocks a stale push here (git runs ${pp.path}, which ${pp.text == null ? "does not exist" : pp.exec ? "does not call trailstone" : "is not executable, so git skips it"}); run \`trailstone install\` inside this repo`
+    : pp.refs ? "pre-push guard installed" : `the pre-push guard at ${pp.path} is an older form that checks the checked-out branch, not the one being pushed — run \`trailstone install\` again`);
   if (isShallow(r)) say(false, "SHALLOW clone — staleness cannot be computed without history; `git fetch --unshallow`");
 
   const last = (() => { try { return readFileSync(captureLog(), "utf8").trim().split("\n").at(-1); } catch { return null; } })();
@@ -1768,7 +1844,7 @@ function mcp(f = {}) {
         const cf = renderConflicts(conflictsAt(rows || [], rel(r, a.file)));
         return (g.length ? `Decisions governing ${a.file} — honor these:\n` + g.map((d) => `[${d.id}] ${d.decision}${d.why ? ` (why: ${d.why})` : ""}`).join("\n") : `No decision governs ${a.file}.`) + (cf ? "\n\n" + cf : "");
       }
-      case "stale": { const st = stale(r, rows || []), cf = renderConflicts(conflicts(rows || [])); logFires(r, st, "mcp"); return [cf, st.length ? renderStale(st) : ""].filter(Boolean).join("\n\n") || "Clean — nothing rests on a reversed decision."; }
+      case "stale": { const st = stale(r, rows || []), cf = renderConflicts(conflicts(rows || [])); logFires(r, st, "mcp"); return [cf, st.blind ? NOT_CHECKED : renderStale(st)].filter(Boolean).join("\n\n") || "Clean — nothing rests on a reversed decision."; }
       case "decide": {
         if (!a.decision) return "decision is required.";
         if (!load(r) && !a.private) { mkdirSync(join(r, ".trailstone"), { recursive: true }); writeFileSync(join(r, LEDGER), HEADER); }
@@ -1933,9 +2009,9 @@ function uninstall() {
 
   const r = root();
   if (r) {
-    const pp = join(git(["rev-parse", "--git-dir"], r), "hooks", "pre-push");
-    if (existsSync(pp) && readFileSync(pp, "utf8").includes(basename(SELF))) { rmSync(pp); console.log(`removed ${pp}`); }
-    else if (existsSync(pp)) console.log(`${pp} is not ours — left alone`);
+    const { path: pp, text, own, runs } = prePush(r);
+    if (own && OUR_PRE_PUSH.test(text || "")) { rmSync(pp); console.log(`removed ${pp}`); }
+    else if (text != null) console.log(`${pp} is not ours — left alone${runs ? "; remove its trailstone line by hand" : ""}`);
 
     // Cursor hooks: strip only OUR entries, keep everyone else's, and delete the file only if it
     // is left with nothing but a version number — it is the user's file, not ours.
@@ -2005,16 +2081,17 @@ function install(f = {}) {
   }
   const r = root();
   if (r) {
-    const pp = join(git(["rev-parse", "--git-dir"], r), "hooks", "pre-push");
-    const ours = `#!/bin/sh\nexec "${NODE_ABS}" "${SELF_CMD}" stale\n`;
-    let cur = null; try { cur = readFileSync(pp, "utf8"); } catch {}
+    const { path: pp, text: cur, own, runs, refs, exec } = prePush(r);
+    const cmd = `"${NODE_ABS}" "${SELF_CMD}" stale --pre-push`, ours = `#!/bin/sh\nexec ${cmd}\n`;
     // A pre-push we wrote earlier is ours to refresh (node or the script may have moved since); anyone
     // else's we never clobber. Telling the user to "add" a line the hook already runs read as broken.
-    if (cur === ours) console.log(`pre-push ok (${pp})`);
-    else if (cur == null || /^#!\/bin\/sh\nexec "[^"\n]+" "[^"\n]*trailstone[^"\n]*" stale\n?$/.test(cur)) {
+    if (own && cur === ours && exec) console.log(`pre-push ok (${pp})`);
+    else if (own && (cur == null || OUR_PRE_PUSH.test(cur))) {
       mkdirSync(dirname(pp), { recursive: true }); writeFileSync(pp, ours); chmodSync(pp, 0o755); console.log(`pre-push → ${pp}${cur == null ? "" : " (updated)"}`);
-    } else if (/trailstone/.test(cur) && /\bstale\b/.test(cur)) console.log(`pre-push at ${pp} is yours and already runs trailstone stale — left alone`);
-    else console.log(`pre-push exists at ${pp} — add: "${NODE_ABS}" "${SELF_CMD}" stale`);
+    } else if (runs) console.log(`pre-push at ${pp} is yours and already runs trailstone stale — left alone${refs ? "" : ". Make it `stale --pre-push`, so it checks the branch being pushed and not the one checked out"}`);
+    else if (own) console.log(`pre-push exists at ${pp} — add: ${cmd}`);
+    // A hooks directory of the user's own is often committed: no absolute paths of this machine in it.
+    else console.log(`NO pre-push guard yet: core.hooksPath is set, so git runs ${pp}, which is yours to edit. Add this line to it (create it, executable, if missing):\n  npx -y trailstone stale --pre-push`);
     // reserve the private-ledger slot in .gitignore now, before any private decision exists
     if (ignorePrivate(r)) console.log(`.gitignore += ${PRIVATE_REL} (the private ledger never gets committed)`);
     if (f["no-rules"]) console.log("skipped the agent rules file (--no-rules)");
@@ -2447,7 +2524,7 @@ function selfcheck() {
       ok(after.length === 4 && after.every((c) => c === cmds[0]), `re-install repoints our hooks to the current script, without duplicating them (got: ${after.join(" | ")})`);
     }
     const pp = readFileSync(join(dir, ".git", "hooks", "pre-push"), "utf8");
-    ok(/^exec "[^"]+" "[^"]+" stale$/m.test(pp) && !pp.includes("\\"), "pre-push quotes both paths, absolute node, forward slashes");
+    ok(/^exec "[^"]+" "[^"]+" stale --pre-push$/m.test(pp) && !pp.includes("\\"), "pre-push quotes both paths, absolute node, forward slashes");
     ok(/\.gitignore \+= /.test(res.stdout), "install says it added the private ledger to .gitignore");
     // Re-install (an upgrade): our own pre-push is recognised, not reported as someone else's hook.
     writeFileSync(join(dir, ".git", "hooks", "pre-push"), `#!/bin/sh\nexec "/old/node" "/old/lib/trailstone/trailstone.mjs" stale\n`);
@@ -2844,6 +2921,92 @@ function selfcheck() {
     append(dir, R("d_s", "cookies, not JWT", { supersedes: aId, scope: ["src/**"] })); // re-scope: same rule, wider files
     ok(stale(dir).some((s) => s.file === "src/auth/session.ts" && s.replacedById === aId), "a re-scope keeps the original reversal's flags (it only adds newly covered files)");
     rmSync(dir, { recursive: true, force: true });
+  }
+
+  { // The gate and the hook location, through real git pushes (review, 2026-12-28: each of these said "clean").
+    const base = mkdtempSync(join(tmpdir(), "trailstone-gate-")), dir = join(base, "a"), home = join(base, "home");
+    mkdirSync(join(dir, "src"), { recursive: true }); mkdirSync(home);
+    const old = { GIT_AUTHOR_DATE: "2020-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2020-01-01T00:00:00Z" };
+    const env = { ...process.env, HOME: home, USERPROFILE: home, TRAILSTONE_FETCH: "0" }; delete env.TRAILSTONE_PRIVATE;
+    const gx = (args, e = {}, cwd = dir) => spawnSync("git", args, { cwd, encoding: "utf8", env: { ...env, ...e } });
+    const run = (args, o = {}) => spawnSync(process.execPath, [SELF, ...args], { cwd: dir, encoding: "utf8", env, ...o });
+    const push = (...a) => gx(["push", "origin", ...a]);
+    gx(["init", "-q", "--bare", join(base, "o.git")], {}, base); gx(["init", "-q", "-b", "main"]);
+    for (const [k, v] of [["user.email", "t@t"], ["user.name", "t"], ["core.autocrlf", "false"], ["remote.origin.url", join(base, "o.git")], ["remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]]) gx(["config", k, v]);
+    for (const f of ["a.ts", "café.ts", "with space.ts"]) writeFileSync(join(dir, "src", f), "old rule\n");
+    writeFileSync(join(dir, "free.ts"), "x\n");
+    // install from a SUBDIRECTORY still reaches the hook git runs
+    const inst = run(["install", "--no-rules"], { cwd: join(dir, "src") });
+    ok(existsSync(join(dir, ".git", "hooks", "pre-push")) && !existsSync(join(dir, "src", ".git")), `install from a subdirectory writes the repo's own hook (got: ${inst.stdout})`);
+    mkdirSync(join(dir, ".trailstone")); writeFileSync(join(dir, LEDGER), HEADER);
+    append(dir, { id: "d_1", at: "2020-01-02T00:00:00Z", by: "t", decision: "JWT, not cookies", scope: ["src/"] });
+    gx(["add", "-A"]); gx(["commit", "-qm", "base"], old); gx(["tag", "v1"]);
+    ok(push("main").status === 0, "a clean push goes through the real hook");
+    gx(["checkout", "-qb", "bad"]);
+    append(dir, { id: "d_2", at: "2021-01-01T00:00:00Z", by: "t", decision: "cookies, not JWT", scope: ["src/"], supersedes: "d_1" });
+    gx(["add", "-A"]); gx(["commit", "-qm", "reverse"]);
+    ok(stale(dir).map((x) => x.file).sort().join() === "src/a.ts,src/café.ts,src/with space.ts", `non-ASCII and spaced names are flagged (got: ${stale(dir).map((x) => x.file)})`);
+    ok(push("bad").status !== 0, "a stale branch is blocked");
+    writeFileSync(join(dir, "src", "a.ts"), "old rule\n// wip\n"); writeFileSync(join(dir, "src", "with space.ts"), "wip\n");
+    const wip = push("bad");
+    ok(wip.status !== 0 && /src\/a\.ts/.test(wip.stderr) && /2 of these have uncommitted edits/.test(wip.stderr), `an uncommitted edit does not clear the push guard (got: ${wip.stderr})`);
+    ok(stale(dir).map((x) => x.file).join() === "src/café.ts", "in a session an uncommitted edit still clears, spaced names too");
+    ok(/cleared 1 stale flag/.test(run(["validate", "d_1", "--scope", "src/a.ts"]).stdout), "validate clears a flag on a file with uncommitted edits");
+    gx(["checkout", "-q", "--", "."]);
+    // the ref being pushed is judged, not the checkout
+    gx(["checkout", "-q", "main"]);
+    const other = push("bad");
+    ok(other.status !== 0 && /checking bad, which this push publishes/.test(other.stderr), `a stale branch that is not checked out is blocked (got: ${other.stderr})`);
+    gx(["checkout", "-qb", "free"]); writeFileSync(join(dir, "free.ts"), "y\n"); gx(["commit", "-qam", "free"]); gx(["checkout", "-q", "bad"]);
+    ok(push("free").status === 0, "a clean branch pushes while a stale one is checked out");
+    gx(["update-ref", "refs/heads/main", "bad"]); // the reversal is on main now, so v1's files read stale: only "already published" lets it through
+    ok(push("v1").status === 0 && push("--delete", "free").status === 0, "a tag on published history and a branch deletion publish nothing stale");
+    gx(["update-ref", "refs/heads/main", "v1"]);
+    gx(["tag", "v2"]); ok(push("v2").status !== 0, "a tag that publishes stale commits is blocked");
+    { // the list can arrive late: git writes it after starting the hook, and a relaying hook later still
+      gx(["checkout", "-q", "main"]); const oid = gx(["rev-parse", "bad"]).stdout.trim();
+      const late = spawnSync(process.execPath, ["-e", `const c = require("child_process").spawn(process.execPath, [${JSON.stringify(SELF)}, "stale", "--pre-push"], { stdio: ["pipe", "inherit", "inherit"] }); setTimeout(() => c.stdin.end("refs/heads/bad ${oid} refs/heads/bad ${"0".repeat(40)}\\n"), 700); c.on("exit", (x) => process.exit(x));`], { cwd: dir, encoding: "utf8", env });
+      ok(late.status === 1 && /checking bad/.test(late.stderr), `ref lines that arrive late are still read (got: ${late.status} ${late.stdout}${late.stderr})`);
+      ok(push("origin/main:refs/heads/release").status === 0, "a branch cut from a published commit pushes");
+      gx(["checkout", "-q", "bad"]);
+      gx(["mv", "src/a.ts", "src/moved.ts"]); ok(/src\/a\.ts/.test(push("bad").stderr), "a staged rename does not clear the file the push still sends"); gx(["reset", "-q", "--hard"]);
+      writeFileSync(join(dir, PRIVATE_LEDGER), PRIVATE_HEADER); gx(["add", "-f", PRIVATE_REL]); gx(["commit", "-qm", "oops"]); gx(["rm", "-q", "--cached", PRIVATE_REL]);
+      ok(/HEAD has \.trailstone\/private\.yml committed/.test(push("bad").stderr), "a committed private ledger is blocked after a mere `git rm --cached`");
+      rmSync(join(dir, PRIVATE_LEDGER)); gx(["reset", "-q", "--hard", "HEAD~1"]);
+    }
+    const pp = (input) => run(["stale", "--pre-push"], { input }).status;
+    ok(pp("") === 1 && pp("garbage\n") === 1, "no ref lines (another command read them), or unreadable ones, check the checkout instead of passing");
+    // git failing inside the guard is "not checked", never "clean"
+    const obj = gx(["rev-parse", "main"]).stdout.trim(), op = join(dir, ".git", "objects", obj.slice(0, 2), obj.slice(2)), keep = readFileSync(op);
+    rmSync(op, { force: true });
+    const blind = run(["stale"]);
+    ok(blind.status === 1 && /NOT checked/.test(blind.stderr) && stale(dir).blind && !/reversed decision/.test(sessionStale(stale(dir))), `a failing git log fails the guard (got: ${blind.status} ${blind.stdout}${blind.stderr})`);
+    writeFileSync(op, keep);
+    // --anon carries no decision text, private or public
+    for (const a of [["report", "--anon"], ["report", "--anon", "--json"]]) { const o = run(a).stdout; ok(/\*\.ts/.test(o) && !/JWT|cookies|café/.test(o), `${a.join(" ")} leaks no decision text or file name (got: ${o})`); }
+    ok(/was: JWT/.test(run(["report"]).stdout), "a plain report still shows the text");
+    // a linked worktree shares the main checkout's hooks
+    const wt = join(base, "wt"), hook = join(dir, ".git", "hooks", "pre-push"); rmSync(hook);
+    gx(["worktree", "add", "-q", wt, "-b", "wt"]); run(["install", "--no-rules"], { cwd: wt });
+    ok(existsSync(hook) && /ok {2}pre-push guard installed/.test(run(["doctor"], { cwd: wt }).stdout) && gx(["push", "origin", "wt"], {}, wt).status !== 0, "install in a linked worktree wires the hook git runs there");
+    writeFileSync(hook, readFileSync(hook, "utf8").replace(" --pre-push", ""));
+    ok(/older form/.test(run(["doctor"]).stdout), "doctor names a pre-push from before --pre-push");
+    if (process.platform !== "win32") {
+      run(["install", "--no-rules"]); chmodSync(hook, 0o644);
+      ok(/not executable/.test(run(["doctor"]).stdout), "doctor says when git skips a non-executable hook");
+      run(["install", "--no-rules"]); ok(/ok {2}pre-push guard installed/.test(run(["doctor"]).stdout), "re-install makes its hook executable again");
+    }
+    // core.hooksPath (husky): never claim a guard git will not run, never write the user's directory
+    mkdirSync(join(dir, ".husky", "_"), { recursive: true }); gx(["config", "core.hooksPath", ".husky/_"]);
+    const hi = run(["install", "--no-rules"]), hp = join(dir, ".husky", "pre-push");
+    ok(/NO pre-push guard yet/.test(hi.stdout) && hi.stdout.includes(".husky") && !existsSync(hp) && /NO pre-push guard/.test(run(["doctor"]).stdout), "with core.hooksPath set, install and doctor say there is no guard, and name the file");
+    writeFileSync(hp, "# npx trailstone stale --pre-push\n"); ok(/NO pre-push guard/.test(run(["doctor"]).stdout), "a commented-out line is not a guard");
+    const mine = "npm test\nnpx -y trailstone stale --pre-push\n"; writeFileSync(hp, mine);
+    ok(/ok {2}pre-push guard installed/.test(run(["doctor"]).stdout), "doctor sees the line once it is added");
+    run(["uninstall"]); ok(readFileSync(hp, "utf8") === mine, "uninstall never deletes a user's own pre-push");
+    gx(["config", "--unset", "core.hooksPath"]); writeFileSync(hook, `#!/bin/sh\nnpm test\n"node" "${SELF_CMD}" stale --pre-push\n`);
+    run(["uninstall"]); ok(existsSync(hook), "nor one in .git/hooks that also runs something else");
+    rmSync(base, { recursive: true, force: true });
   }
 
   console.log("trailstone selfcheck: OK");

@@ -10,7 +10,7 @@ this file states its whole surface honestly.
 - **Writes these other files in your repo:**
   - `init` adds merge rules for the two ledgers to `.gitattributes`.
   - `install` adds the private ledger to `.gitignore`, a rules block to `AGENTS.md` (`--no-rules`
-    skips it) and `.git/hooks/pre-push`.
+    skips it) and `.git/hooks/pre-push` (with `core.hooksPath` set it writes no hook and prints the line to add).
   - If you use Cursor, `install` also writes `.cursor/hooks.json` and a small wrapper script in
     `.cursor/hooks/`, plus `.cursor/rules/trailstone.mdc` if the repo already has `.cursor/`
     (`--no-rules` skips that one too).
