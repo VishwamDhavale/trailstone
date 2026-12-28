@@ -146,7 +146,8 @@ the `scope` they re-checked, plus `wrong: true` for a false-positive fire.
 2. **Stale** = a tracked file whose *last commit predates* a reversal of a decision
    whose `scope` matches it. Scope match is exact path, directory prefix, or glob —
    never fuzzy.
-3. **Clears** three ways: edit the file in the working tree, commit it after the
+3. **Clears** three ways: edit the file in the working tree (in a session only — the push guard and
+   `trailstone stale` read committed content), commit it after the
    reversal, or add a `validation` row naming the decision (dated after the reversal).
 
 `status: proposed` binds nothing — not in force, never flags anything stale — until a person ratifies it
@@ -179,7 +180,11 @@ edits, and synchronously (5 s cap) at `Stop` and in the pre-push guard. They nev
 credentials and fail open; `TRAILSTONE_FETCH=0` turns fetching off. A linked worktree shares the main
 checkout's private ledger.
 
-`pre-push` runs `stale` and **exits 1** when a stale file is about to be pushed.
+`pre-push` runs `stale --pre-push` and **exits 1** when a stale file is about to be pushed. It checks the
+commits being pushed, not whatever is checked out, and an uncommitted edit does not clear a file there: a
+push sends the last commit. If `core.hooksPath` is set (husky), git ignores `.git/hooks`, so `install`
+prints the line to add to your own `pre-push` instead of writing one, and `doctor` says there is no guard
+until you add it.
 
 ## Other agents — Codex, Cursor, Claude Desktop, …
 

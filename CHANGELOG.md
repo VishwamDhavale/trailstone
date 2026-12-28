@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed — `report --anon` printed decision text.** For files stale at that moment it included the full "was → now" text, `--private` decisions too, although the README calls the output safe to paste. It now carries counts and short file extensions only. If you pasted a report that listed stale files, check what it said.
+- **Fixed — an uncommitted edit let a stale file through the push guard.** One unrelated uncommitted line made the guard say "clean" while the old committed version was pushed. The guard, `trailstone stale` and `validate` now judge committed content; inside an agent session an uncommitted edit still clears the flag. The same goes for a staged rename, and for `private.yml` untracked but not yet committed as removed.
+- **Fixed — the guard checked the checked-out branch, not the one being pushed.** The hook is now `stale --pre-push`, which reads the refs git hands it. Deleting a branch, or pushing a commit some remote already has, is no longer blocked. **Run `trailstone install` again in each repo** to get the new hook; `doctor` names an older one.
+- **Fixed — a `private.yml` committed and then removed was still published.** The guard looked at the latest commit only, but a push sends every commit. It now blocks a push when any unpushed commit carries the file, names the commits, and says how to take it out.
+- **Fixed — removing the Node version that ran `install` made every push fail.** An nvm or fnm upgrade takes the globally installed trailstone with it too. The hook now falls back to the node and trailstone on PATH, then npx. If none is there the push still fails, and the message says what to do.
+- **Fixed — the same upgrade silenced the Claude Code and Codex hooks.** They now fall back to the node and trailstone on PATH, and `doctor` names a hook path that no longer exists. Run `trailstone install` again to get this; Codex then asks you to trust the changed hooks in `/hooks`.
+- **Fixed — `install` could write a hook git never runs, and `doctor` called it installed.** This happened with `core.hooksPath` set (husky), in a linked worktree, and from a subdirectory. The location now comes from git. With `core.hooksPath` set, `install` prints the line to add and `doctor` reports no guard until it is there. `doctor` also notices a hook that is not executable.
+- **Fixed — `uninstall` deleted any pre-push that mentioned trailstone**, including your own hook with our line added. It now removes only a file that is entirely ours.
+- **Fixed — file names with non-ASCII characters were never flagged**, because git prints them quoted and escaped.
+- **Fixed — a failing or timed-out `git log` read as "clean".** The guard now fails and says staleness was not checked.
+
 ## 0.3.10
 
 - **Fixed — a merge could strip a decision's scope.** `merge=union` does not keep ledger rows whole: when two branches each appended a row ending in the same lines (the same scope, or the same `supersedes`), git kept one copy of those lines, attached to one row. The other decision lost its scope and its `supersedes`, so it governed nothing and reversed nothing, with no error. Rows are now written with `id` first and `at` last, so no two rows share a first or last line. Rows already in a ledger are unaffected; only rows appended concurrently were at risk.

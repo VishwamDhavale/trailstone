@@ -10,7 +10,7 @@ this file states its whole surface honestly.
 - **Writes these other files in your repo:**
   - `init` adds merge rules for the two ledgers to `.gitattributes`.
   - `install` adds the private ledger to `.gitignore`, a rules block to `AGENTS.md` (`--no-rules`
-    skips it) and `.git/hooks/pre-push`.
+    skips it) and `.git/hooks/pre-push` (with `core.hooksPath` set it writes no hook and prints the line to add).
   - If you use Cursor, `install` also writes `.cursor/hooks.json` and a small wrapper script in
     `.cursor/hooks/`, plus `.cursor/rules/trailstone.mdc` if the repo already has `.cursor/`
     (`--no-rules` skips that one too).
@@ -79,8 +79,8 @@ On a public or shared repo, **your decisions are published.** Two things follow:
   read. Reversing or validating a private decision stays private too. Point it at a store
   outside the repo entirely with `TRAILSTONE_PRIVATE=/path/to/private.yml`.
 
-  The pre-push guard (`trailstone stale`) refuses the push if `private.yml` was ever
-  force-added to git, and `trailstone doctor` reports whether it is safely untracked.
+  The pre-push guard refuses the push if `private.yml` was force-added to git, in the latest
+  commit or in any unpushed one before it, and `trailstone doctor` reports whether it is safely untracked.
 
 Rewriting history to remove an already-pushed *public* decision is possible (`git
 filter-repo`) but imperfect once it is out — clones and forks keep their copies. The reliable
