@@ -64,7 +64,7 @@ try {
   // 5. the hook command names an ABSOLUTE node (a GUI editor inherits no shell PATH).
   const settings = JSON.parse(readFileSync(join(HOME, ".claude", "settings.json"), "utf8"));
   const cmds = Object.values(settings.hooks || {}).flat().flatMap((g) => g.hooks || []).map((h) => h.command || "");
-  ok(cmds.length && cmds.every((c) => /^"[^"]+node[^"]*"/.test(c)), "hook commands use an absolute node path, not bare `node`");
+  ok(cmds.length && cmds.every((c) => /^(env )?"[^"]+node[^"]*"/.test(c)), "hook commands use an absolute node path, not bare `node`");
 
   // 6. the whole loop: decide → reverse → stale → push BLOCKED → validate clears.
   ts(["init", "--goal", "cold"], { cwd: repo });

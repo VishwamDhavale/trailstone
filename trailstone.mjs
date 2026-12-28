@@ -1785,6 +1785,8 @@ function doctor() {
     else if (c) say(false, `only ${c}/4 Codex hooks installed — run \`install\``);
     else console.log("  --  Codex found, no trailstone hooks in ~/.codex/hooks.json — `install` adds them");
   }
+  const gone = [...new Set([...goneHookPaths(CLAUDE_HOOKS()), ...goneHookPaths(CODEX_HOOKS())])];
+  if (gone.length) say(false, `the agent hooks name a path that no longer exists (${gone.join(", ")}), so they may be silent — run \`trailstone install\` again`);
   // Phrase per state: "✗ pre-push guard installed" reads as installed. doctor is the one command
   // whose entire job is telling you the truth about your setup, so its negatives must read negative.
   const pp = prePush(r);
@@ -2066,9 +2068,20 @@ const CLAUDE_HOOKS = () => join(homedir(), ".claude", "settings.json");
 const CODEX_HOOKS = () => join(homedir(), ".codex", "hooks.json");
 const HOOK_EVENTS = { claude: "Edit|Write|MultiEdit|NotebookEdit", codex: "apply_patch|Edit|Write" };
 const ours = (h) => (h.command || "").includes(basename(SELF));
+// Absolute paths first, then PATH: an nvm/fnm upgrade removes the node that ran `install`, and the
+// trailstone under it, and the agent then got no warnings at all with nothing said. `||` reads the same in
+// sh and cmd. The next one runs only when the last could not start: a hook that starts always exits 0, and
+// one that does not has read none of stdin. It ends in `hook` (countHooks). No npx here, unlike the pre-push:
+// this runs on every prompt, and a download has no place there.
+const HOOK_CMD = () => { const win = process.platform === "win32", quiet = win ? "" : " 2>/dev/null", env = win ? "" : "env "; // cmd has neither
+  // env: fish drops the whole line, `||` included, when a command it names does not exist.
+  return `${env}"${NODE_ABS}" "${SELF_CMD}" hook${quiet} || ${env}node "${SELF_CMD}" hook${quiet} || trailstone hook`; };
+// Paths our entries name first that are gone: the fallback may be carrying them, and a GUI editor has no PATH to fall back on.
+const goneHookPaths = (file) => { try { return [...new Set(Object.values(readJson(file, {}).hooks ?? {}).flat().flatMap((g) => g.hooks || []).filter(ours)
+  .flatMap((h) => (h.command.match(/^(?:env )?"([^"]+)" "([^"]+)"/) || []).slice(1)).filter((p) => isAbsolute(p) && !existsSync(p)))]; } catch { return []; } };
 function wireHooks(file, editMatcher) { // idempotent: adds OUR entry per event, keeps everyone else's
   const s = readJson(file, {}); s.hooks = s.hooks || {};
-  const cmd = `"${NODE_ABS}" "${SELF_CMD}" hook`;
+  const cmd = HOOK_CMD();
   for (const [ev, matcher] of [["SessionStart"], ["UserPromptSubmit"], ["PreToolUse", editMatcher], ["Stop"]]) {
     s.hooks[ev] = s.hooks[ev] || [];
     // An entry of ours is refreshed, not kept: node and the script move (an npm install vs a checkout,
@@ -2534,8 +2547,8 @@ function selfcheck() {
     ok(cmds.length === 4, `install writes all four hooks (got ${cmds.length})`);
     // Both paths quoted, and node given ABSOLUTELY: a GUI editor inherits no shell PATH, so bare
     // `node` is missing for anyone on nvm/fnm/asdf and the hook fails silently.
-    ok(cmds.every((c) => /^"[^"]+" "[^"]+" hook$/.test(c)), `hook commands quote both the node binary and the script path (got: ${cmds[0]})`);
-    ok(cmds.every((c) => isAbsolute(c.split('" "')[0].replace(/^"/, ""))), `the node binary is an absolute path, not bare "node" (got: ${cmds[0]})`);
+    ok(cmds.every((c) => /^(env )?"[^"]+" "[^"]+" hook( 2>\/dev\/null)? \|\| (env )?node "[^"]+" hook( 2>\/dev\/null)? \|\| trailstone hook$/.test(c)), `hook commands quote both the node binary and the script path (got: ${cmds[0]})`);
+    ok(cmds.every((c) => isAbsolute(c.split('" "')[0].replace(/^(env )?"/, ""))), `the node binary is an absolute path, not bare "node" (got: ${cmds[0]})`);
     ok(cmds.every((c) => !c.includes("\\")), "hook commands contain no backslashes (git-bash on Windows)");
     { // Re-install after the script moved: our entries are repointed, not left on the old path.
       const moved = JSON.parse(readFileSync(join(home, ".claude", "settings.json"), "utf8"));
@@ -2560,6 +2573,35 @@ function selfcheck() {
     // in the one command whose entire job is answering "is it watching?".
     const doc = spawnSync(process.execPath, [SELF, "doctor"], { cwd: dir, encoding: "utf8", env: { ...process.env, HOME: home, USERPROFILE: home } });
     ok(/all 4 Claude Code hooks installed/.test(doc.stdout), `doctor sees the hooks install just wrote (got: ${(doc.stdout.split("\n").find((l) => l.includes("hook")) || "").trim()})`);
+    { // the paths install baked in are gone (an nvm/fnm upgrade): both harnesses' hooks still answer, stdin intact
+      const run = (a) => spawnSync(process.execPath, [SELF, ...a], { cwd: dir, encoding: "utf8", env: { ...process.env, HOME: home, USERPROFILE: home } });
+      mkdirSync(join(home, ".codex")); run(["install", "--no-rules"]);
+      const bin = join(home, "bin"), hd = join(home, "hk"), P = Object.keys(process.env).find((k) => /^path$/i.test(k)), sep = process.platform === "win32" ? ";" : ":"; mkdirSync(bin); mkdirSync(hd);
+      execFileSync("git", ["init", "-q"], { cwd: hd }); mkdirSync(join(hd, ".trailstone")); writeFileSync(join(hd, LEDGER), HEADER); append(hd, { id: "g_h", kind: "goal", at: "2026-01-01T00:00:00Z", by: "t", decision: "fallback goal" });
+      const fire = (cmd) => spawnSync(cmd, { shell: true, cwd: hd, encoding: "utf8", input: JSON.stringify({ hook_event_name: "SessionStart", cwd: hd, session_id: `fb-${Date.now()}` }),
+        env: { ...process.env, TRAILSTONE_FETCH: "0", [P]: [bin, dirname(process.execPath), process.env[P]].join(sep) } });
+      const good = (o) => o.status === 0 && /fallback goal/.test(o.stdout) && o.stdout.trim().endsWith("}}") && o.stdout.split("hookEventName").length === 2;
+      for (const file of [join(home, ".claude", "settings.json"), join(home, ".codex", "hooks.json")]) {
+        const c = Object.values(JSON.parse(readFileSync(file, "utf8")).hooks).flat().flatMap((g) => g.hooks).map((h) => h.command).find((x) => x.includes(basename(SELF)));
+        ok(good(fire(c)), `the hook answers once with everything in place (got: ${JSON.stringify(fire(c))})`);
+        const noNode = c.replace(NODE_ABS, "/gone/node");
+        // a dud first on PATH: a trailstone installed on this machine must not rescue the case under test
+        writeFileSync(join(bin, "trailstone"), "#!/bin/sh\nexit 9\n"); chmodSync(join(bin, "trailstone"), 0o755); writeFileSync(join(bin, "trailstone.cmd"), "@exit /b 9\r\n");
+        ok(good(fire(noNode)), `a removed node falls back to the one on PATH (got: ${JSON.stringify(fire(noNode))})`);
+        if (process.platform !== "win32") {
+          writeFileSync(join(bin, "trailstone"), `#!/bin/sh\nexec "${NODE_ABS}" "${SELF_CMD}" "$@"\n`); chmodSync(join(bin, "trailstone"), 0o755);
+          const noSelf = noNode.replaceAll(SELF_CMD, "/gone/trailstone.mjs");
+          ok(good(fire(noSelf)) && !fire(noSelf).stderr, `a removed trailstone falls back to the one on PATH, quietly (got: ${JSON.stringify(fire(noSelf))})`);
+          if (spawnSync("fish", ["-c", "true"]).status === 0) { // where there is one: it treats a missing command unlike sh
+            const o = spawnSync("fish", ["-c", noNode], { cwd: hd, encoding: "utf8", input: JSON.stringify({ hook_event_name: "SessionStart", cwd: hd, session_id: "fish" }), env: { ...process.env, TRAILSTONE_FETCH: "0" } });
+            ok(good(o), `the fallback works in fish too (got: ${JSON.stringify(o)})`);
+          }
+        }
+      }
+      const cxf = join(home, ".codex", "hooks.json"); writeFileSync(cxf, readFileSync(cxf, "utf8").replaceAll(JSON.stringify(NODE_ABS).slice(1, -1), "/gone/node"));
+      ok(/no longer exists \(\/gone\/node\)/.test(run(["doctor"]).stdout), "doctor names a hook path that is gone");
+      rmSync(join(home, ".codex"), { recursive: true });
+    }
     // …and there must be a way out again. A tool that edits settings.json without an
     // uninstall leaves people hand-editing JSON to be rid of it.
     spawnSync(process.execPath, [SELF, "uninstall"], { cwd: dir, encoding: "utf8", env: { ...process.env, HOME: home, USERPROFILE: home } });
