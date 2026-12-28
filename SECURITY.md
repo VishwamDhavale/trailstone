@@ -79,8 +79,8 @@ On a public or shared repo, **your decisions are published.** Two things follow:
   read. Reversing or validating a private decision stays private too. Point it at a store
   outside the repo entirely with `TRAILSTONE_PRIVATE=/path/to/private.yml`.
 
-  The pre-push guard (`trailstone stale`) refuses the push if `private.yml` was ever
-  force-added to git, and `trailstone doctor` reports whether it is safely untracked.
+  The pre-push guard refuses the push if `private.yml` was force-added to git, in the latest
+  commit or in any unpushed one before it, and `trailstone doctor` reports whether it is safely untracked.
 
 Rewriting history to remove an already-pushed *public* decision is possible (`git
 filter-repo`) but imperfect once it is out — clones and forks keep their copies. The reliable

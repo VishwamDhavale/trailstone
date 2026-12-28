@@ -1435,7 +1435,7 @@ async function main(argv) {
       refreshDefault(r, true); // the guard is where a reversal someone else pushed must not be missed
       const tips = f["pre-push"] ? pushedTips(r) : null;
       if (tips && !tips.length) { console.log("trailstone: this push publishes no new commits — nothing to check."); return; }
-      for (const at of tips || [null]) if (!gate(r, at)) process.exit(1);
+      for (const at of tips || [null]) if (!gate(r, at, !!f["pre-push"])) process.exit(1);
       return;
     }
     case "stats": return stats(r);
@@ -1493,11 +1493,21 @@ function guard(r, rows = load(r) || [], at = null) { const st = stale(r, rows, {
 // It judges COMMITTED content: a push sends the last commit, so an uncommitted edit clears nothing here
 // (it does in a session, where the agent is still working). One unrelated dirty line used to let the
 // stale version through.
-function gate(r, at = null) {
+function gate(r, at = null, pushing = false) {
   const rows = load(r, { at }), name = at ? tryGitIn(r)(["name-rev", "--name-only", "--refs=refs/heads/*", "--no-undefined", at]) || at.slice(0, 8) : "";
   const no = (...parts) => { console.error([at ? `trailstone: checking ${name}, which this push publishes (it is not checked out here):` : "", ...parts].filter(Boolean).join("\n")); return false; };
+  // A push sends every commit, not just the tip: private.yml added in one unpushed commit and removed in the
+  // next looked clean here and was published in the history. --full-history: a branch that added and removed
+  // it is otherwise simplified away; -m: a merge can add it too. Only when pushing: a CI checkout of a tag
+  // has no remote refs, so there everything would look unpushed.
+  // ponytail: "unpushed" = on no remote; one that is on a private remote is not re-checked for a second, public one.
+  const leaks = pushing && listFiles(r, at || "HEAD")?.length
+    ? [...new Set(git(["log", "-m", "--full-history", "--diff-filter=d", "--format=%h", at || "HEAD", "--not", "--remotes", "--", PRIVATE_REL], r, 120000).split("\n").filter(Boolean))] : [];
+  if (leaks.length)
+    return no(`trailstone: this push would publish .trailstone/private.yml, which holds decisions meant to stay local. It is in ${leaks.length} unpushed commit${leaks.length === 1 ? "" : "s"} of ${name || "HEAD"}: ${leaks.slice(0, 5).join(", ")}${leaks.length > 5 ? ", …" : ""}\n` +
+      `  Deleting it in a newer commit is not enough: the older one still carries it. Take it out of each commit above.\n  FIRST copy .trailstone/private.yml somewhere safe: git overwrites ignored files, so the rebase can replace it with an old version.\n  git rebase -i ${leaks.at(-1)}^   (--root if that is the first commit), mark them \`edit\`, and at each stop:\n  git rm --cached .trailstone/private.yml && git commit --amend --no-edit && git rebase --continue\n  If it then stops on a commit that only removed the file (now empty):  git rebase --skip\n  Copy your private.yml back at the end.`);
   if (privateInRepo() && listFiles(r, at || "HEAD")?.includes(PRIVATE_REL)) // HEAD too: after `git rm --cached` the index is clean, the commit is not
-    return no(`trailstone: ${name || "HEAD"} has .trailstone/private.yml committed — it holds decisions meant to stay local.\n  Untrack it on that branch and commit:  git rm --cached .trailstone/private.yml\n  An unpushed commit that added it still carries it: drop it from that commit too (git rebase -i).`);
+    return no(`trailstone: ${name || "HEAD"} has .trailstone/private.yml committed — it holds decisions meant to stay local.\n  Untrack it on that branch and commit:  git rm --cached .trailstone/private.yml`);
   // "clean" must mean "I checked and nothing is stale", never "I had nothing to check".
   // With no ledger this printed "clean" and exited 0 — so a CI gate (`trailstone stale`) on a
   // repo whose ledger was never committed goes green forever, gating nothing, silently.
@@ -1537,7 +1547,19 @@ function prePush(r) {
   const exec = process.platform === "win32" || husky || (() => { try { return !!(statSync(path).mode & 0o111); } catch { return false; } })();
   return { path, text, exec, own: realOf(dir) === realOf(join(common, "hooks")), runs: exec && /trailstone/.test(live) && /\bstale\b/.test(live), refs: /--pre-push\b/.test(live) };
 }
+// Absolute paths first (a GUI git client has no shell PATH), then whatever is on PATH: an nvm/fnm upgrade
+// removes that node AND the trailstone installed under it, and every push then died with "not found".
+// Nothing found still fails the push, and says why: a guard that is gone must not read as a pass.
+const PRE_PUSH_TAIL = `[ -x "$NODE" ] || NODE=$(command -v node)
+[ -n "$NODE" ] && [ -f "$SELF" ] && exec "$NODE" "$SELF" stale --pre-push
+command -v trailstone >/dev/null 2>&1 && exec trailstone stale --pre-push
+command -v npx >/dev/null 2>&1 && exec npx -y trailstone stale --pre-push
+echo "trailstone: node or trailstone has moved, so this push was NOT checked. Run: trailstone install (or skip once: git push --no-verify)" >&2
+exit 1
+`;
+const PRE_PUSH = () => `#!/bin/sh\n# written by \`trailstone install\`\nNODE="${NODE_ABS}"\nSELF="${SELF_CMD}"\n${PRE_PUSH_TAIL}`;
 // A pre-push that is ours and nothing else (this version's or an earlier one's): safe to rewrite or remove.
+const isOurPrePush = (t) => OUR_PRE_PUSH.test(t || "") || (/^#!\/bin\/sh\n# written by `trailstone install`\nNODE="[^"\n]*"\nSELF="[^"\n]*"\n/.test(t || "") && t.split("\n").slice(4).join("\n") === PRE_PUSH_TAIL);
 const OUR_PRE_PUSH = /^#!\/bin\/sh\nexec "[^"\n]+" "[^"\n]*trailstone[^"\n]*" stale( --pre-push)?\n?$/;
 
 // Did the one moment fire, and was it right? Unique fire = (file, reversal).
@@ -2010,7 +2032,7 @@ function uninstall() {
   const r = root();
   if (r) {
     const { path: pp, text, own, runs } = prePush(r);
-    if (own && OUR_PRE_PUSH.test(text || "")) { rmSync(pp); console.log(`removed ${pp}`); }
+    if (own && isOurPrePush(text)) { rmSync(pp); console.log(`removed ${pp}`); }
     else if (text != null) console.log(`${pp} is not ours — left alone${runs ? "; remove its trailstone line by hand" : ""}`);
 
     // Cursor hooks: strip only OUR entries, keep everyone else's, and delete the file only if it
@@ -2082,11 +2104,11 @@ function install(f = {}) {
   const r = root();
   if (r) {
     const { path: pp, text: cur, own, runs, refs, exec } = prePush(r);
-    const cmd = `"${NODE_ABS}" "${SELF_CMD}" stale --pre-push`, ours = `#!/bin/sh\nexec ${cmd}\n`;
+    const cmd = `"${NODE_ABS}" "${SELF_CMD}" stale --pre-push`, ours = PRE_PUSH();
     // A pre-push we wrote earlier is ours to refresh (node or the script may have moved since); anyone
     // else's we never clobber. Telling the user to "add" a line the hook already runs read as broken.
     if (own && cur === ours && exec) console.log(`pre-push ok (${pp})`);
-    else if (own && (cur == null || OUR_PRE_PUSH.test(cur))) {
+    else if (own && (cur == null || isOurPrePush(cur))) {
       mkdirSync(dirname(pp), { recursive: true }); writeFileSync(pp, ours); chmodSync(pp, 0o755); console.log(`pre-push → ${pp}${cur == null ? "" : " (updated)"}`);
     } else if (runs) console.log(`pre-push at ${pp} is yours and already runs trailstone stale — left alone${refs ? "" : ". Make it `stale --pre-push`, so it checks the branch being pushed and not the one checked out"}`);
     else if (own) console.log(`pre-push exists at ${pp} — add: ${cmd}`);
@@ -2524,7 +2546,7 @@ function selfcheck() {
       ok(after.length === 4 && after.every((c) => c === cmds[0]), `re-install repoints our hooks to the current script, without duplicating them (got: ${after.join(" | ")})`);
     }
     const pp = readFileSync(join(dir, ".git", "hooks", "pre-push"), "utf8");
-    ok(/^exec "[^"]+" "[^"]+" stale --pre-push$/m.test(pp) && !pp.includes("\\"), "pre-push quotes both paths, absolute node, forward slashes");
+    ok(/^NODE="[^"]+"\nSELF="[^"]+"$/m.test(pp) && /exec "\$NODE" "\$SELF" stale --pre-push/.test(pp) && !pp.includes("\\"), "pre-push quotes both paths, absolute node, forward slashes");
     ok(/\.gitignore \+= /.test(res.stdout), "install says it added the private ledger to .gitignore");
     // Re-install (an upgrade): our own pre-push is recognised, not reported as someone else's hook.
     writeFileSync(join(dir, ".git", "hooks", "pre-push"), `#!/bin/sh\nexec "/old/node" "/old/lib/trailstone/trailstone.mjs" stale\n`);
@@ -2971,8 +2993,30 @@ function selfcheck() {
       gx(["checkout", "-q", "bad"]);
       gx(["mv", "src/a.ts", "src/moved.ts"]); ok(/src\/a\.ts/.test(push("bad").stderr), "a staged rename does not clear the file the push still sends"); gx(["reset", "-q", "--hard"]);
       writeFileSync(join(dir, PRIVATE_LEDGER), PRIVATE_HEADER); gx(["add", "-f", PRIVATE_REL]); gx(["commit", "-qm", "oops"]); gx(["rm", "-q", "--cached", PRIVATE_REL]);
-      ok(/HEAD has \.trailstone\/private\.yml committed/.test(push("bad").stderr), "a committed private ledger is blocked after a mere `git rm --cached`");
+      ok(/would publish \.trailstone\/private\.yml/.test(push("bad").stderr) && /HEAD has \.trailstone/.test(run(["stale"]).stderr), "a committed private ledger is blocked after a mere `git rm --cached`");
       rmSync(join(dir, PRIVATE_LEDGER)); gx(["reset", "-q", "--hard", "HEAD~1"]);
+      // added in one unpushed commit, removed in the next — also on a branch merged in, which plain `git log <path>` hides
+      gx(["checkout", "-q", "main"]); gx(["checkout", "-qb", "side"]);
+      writeFileSync(join(dir, PRIVATE_LEDGER), PRIVATE_HEADER); gx(["add", "-f", PRIVATE_REL]); gx(["commit", "-qm", "oops"]); const sha = gx(["rev-parse", "--short", "HEAD"]).stdout.trim();
+      gx(["rm", "-qf", PRIVATE_REL]); gx(["commit", "-qm", "remove"]);
+      const linear = push("side"); gx(["checkout", "-q", "main"]); gx(["checkout", "-qb", "hist"]); writeFileSync(join(dir, "h.ts"), "h\n"); gx(["add", "h.ts"]); gx(["commit", "-qm", "own"]); gx(["merge", "-q", "--no-ff", "--no-edit", "side"]); const merged = push("hist"); gx(["checkout", "-q", "main"]); const away = push("hist");
+      ok([linear, merged, away].every((p) => p.status !== 0 && p.stderr.includes(`: ${sha}\n`) && /would publish/.test(p.stderr)), `private.yml removed in a later commit is still blocked, naming the commit (got: ${linear.stderr}${merged.stderr}${away.stderr})`);
+      gx(["push", "-q", "--no-verify", "origin", "side"]); gx(["checkout", "-q", "side"]); writeFileSync(join(dir, "free.ts"), "z\n"); gx(["commit", "-qam", "later"]);
+      ok(push("side").status === 0, "once it is published, later pushes are not blocked over it");
+      gx(["checkout", "-q", "bad"]);
+    }
+    { // the node (and the trailstone under it) that ran install is gone: an nvm/fnm upgrade
+      const hook = join(dir, ".git", "hooks", "pre-push"), good = readFileSync(hook, "utf8"), bin = join(base, "bin"); mkdirSync(bin);
+      const P = Object.keys(env).find((k) => /^path$/i.test(k)), sep = process.platform === "win32" ? ";" : ":";
+      const viaPath = { [P]: [bin, dirname(process.execPath), env[P]].join(sep) };
+      writeFileSync(hook, good.replace(/^NODE=.*$/m, 'NODE="/gone/node"'));
+      const n1 = gx(["push", "origin", "bad"], viaPath);
+      ok(n1.status !== 0 && /STALE/.test(n1.stderr), `a removed node falls back to the one on PATH (got: ${n1.stderr})`);
+      writeFileSync(join(bin, "trailstone"), `#!/bin/sh\necho via-path >&2\nexec "${NODE_ABS}" "${SELF_CMD}" "$@"\n`); chmodSync(join(bin, "trailstone"), 0o755);
+      writeFileSync(hook, good.replace(/^NODE=.*$/m, 'NODE="/gone/node"').replace(/^SELF=.*$/m, 'SELF="/gone/trailstone.mjs"'));
+      const n2 = gx(["push", "origin", "bad"], viaPath);
+      ok(n2.status !== 0 && /via-path/.test(n2.stderr) && /STALE/.test(n2.stderr), `a removed trailstone falls back to the one on PATH, refs included (got: ${n2.stderr})`);
+      ok(/\(updated\)/.test(run(["install", "--no-rules"]).stdout) && readFileSync(hook, "utf8") === good, "re-install refreshes the moved paths");
     }
     const pp = (input) => run(["stale", "--pre-push"], { input }).status;
     ok(pp("") === 1 && pp("garbage\n") === 1, "no ref lines (another command read them), or unreadable ones, check the checkout instead of passing");
@@ -2989,7 +3033,7 @@ function selfcheck() {
     const wt = join(base, "wt"), hook = join(dir, ".git", "hooks", "pre-push"); rmSync(hook);
     gx(["worktree", "add", "-q", wt, "-b", "wt"]); run(["install", "--no-rules"], { cwd: wt });
     ok(existsSync(hook) && /ok {2}pre-push guard installed/.test(run(["doctor"], { cwd: wt }).stdout) && gx(["push", "origin", "wt"], {}, wt).status !== 0, "install in a linked worktree wires the hook git runs there");
-    writeFileSync(hook, readFileSync(hook, "utf8").replace(" --pre-push", ""));
+    writeFileSync(hook, `#!/bin/sh\nexec "${NODE_ABS}" "${SELF_CMD}" stale\n`); // what 0.3.10 wrote
     ok(/older form/.test(run(["doctor"]).stdout), "doctor names a pre-push from before --pre-push");
     if (process.platform !== "win32") {
       run(["install", "--no-rules"]); chmodSync(hook, 0o644);
