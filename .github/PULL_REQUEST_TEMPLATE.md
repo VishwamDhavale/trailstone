@@ -6,7 +6,8 @@
 
 - [ ] `node trailstone.mjs --selfcheck` passes
 - [ ] Non-trivial logic has an assertion added to `--selfcheck`
-- [ ] Still **one file, zero dependencies** (no new package, no build step)
+- [ ] Still **zero dependencies, no build step**
+- [ ] Still small enough to audit (if this splits a file, the real need is named above)
 - [ ] Hooks still **fail open** — every path exits 0 with empty stderr
 - [ ] Nothing that *gates* became fuzzy (staleness stays exact scope + supersession)
 - [ ] The diff is scoped to the change (no whole-file reformatting)

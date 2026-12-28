@@ -5,15 +5,26 @@ this file states its whole surface honestly.
 
 ## What it touches
 
-- **Reads and writes one file in your repo:** `.trailstone/decisions.yml`.
+- **Keeps your decisions in your repo:** `.trailstone/decisions.yml` (committed) and, once you
+  use `--private`, `.trailstone/private.yml` (gitignored, or wherever `TRAILSTONE_PRIVATE` points).
+- **Writes these other files in your repo:**
+  - `init` adds merge rules for the two ledgers to `.gitattributes`.
+  - `install` adds the private ledger to `.gitignore`, a rules block to `AGENTS.md` (`--no-rules`
+    skips it) and `.git/hooks/pre-push`.
+  - If you use Cursor, `install` also writes `.cursor/hooks.json` and a small wrapper script in
+    `.cursor/hooks/`, plus `.cursor/rules/trailstone.mdc` if the repo already has `.cursor/`
+    (`--no-rules` skips that one too).
+  - The hooks keep an empty timestamp file, `trailstone-fetch`, inside `.git`.
 - **Runs `git`**: read-only, except `.git/hooks/pre-push` (written by `install`) and a `git fetch`
   of your `origin` remote's default branch into its remote-tracking ref (see below).
 - **Writes `~/.claude/settings.json`** when you run `install`, to register four hooks — and
   `~/.codex/hooks.json` too if you have Codex, which runs them only after you trust them in `/hooks`.
   It appends its own entries; it does not remove yours. If a `pre-push` hook already
   exists in your repo, it prints the line to add rather than clobbering the file.
-- **Appends a local log:** `~/.trailstone/fires.log` and `~/.trailstone/capture.log`
-  (file paths and decision ids — no file contents).
+- **Appends local logs:** `fires.log`, `surfaces.log` and `capture.log` in `~/.trailstone/`
+  (no file contents).
+- **Keeps small per-session state files** named `trailstone-*` in your system temp folder, such as
+  which files the agent edited.
 - **No server, no account, no token, no telemetry.** Nothing is reported to us, ever.
   The precision numbers only reach us if *you* choose to paste `report --anon`.
 

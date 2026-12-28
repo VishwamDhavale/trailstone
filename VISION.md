@@ -8,7 +8,7 @@ A trailstone is a stack of stones a traveler leaves to mark the trail, so whoeve
 after does not lose the path. This is that, for a codebase built with an AI over
 many weeks.
 
-Trailstone is **one small script and one file in your repo**. No server, no account, no
+Trailstone is **a decision ledger that lives in your repo**. No server, no account, no
 telemetry. `npx trailstone demo` shows the whole idea on a throwaway repo in ten
 seconds.
 

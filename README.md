@@ -4,8 +4,8 @@
 
 When a decision changes while AI agents are already working — yours in other worktrees, or a
 teammate's in their own clone — trailstone gets the new rule to each of them at their next edit, and
-blocks the push of any file still built on the old one. One script and one file in your repo. No
-server, no account, no telemetry.
+blocks the push of any file still built on the old one. The decisions live in your repo, next to the
+code. No server, no account, no telemetry.
 
 ```bash
 npx trailstone demo     # three agents, one reversal, ten seconds

@@ -24,8 +24,10 @@ work; a silent departure is the one thing that is not.
 
 Breaking any of these invalidates the change, however good the code:
 
-1. **One file.** Everything lives in `trailstone.mjs`. Do not split it into modules.
-   A tool that sits in front of every prompt must be auditable in one sitting.
+1. **Small enough to audit.** A tool that sits in front of every prompt must be readable
+   in one sitting. The code lives in `trailstone.mjs` today; split it only when there is a
+   real need, and name that need when you do. A new module must be added to `files` in
+   `package.json`, or the published package breaks.
 2. **Zero dependencies.** Node standard library only. Do not add a package, and do not
    introduce a build step. `npx trailstone` must work on a bare machine.
 3. **Hooks fail open, always.** `hook` must exit 0 with empty stderr on every path —

@@ -6,8 +6,8 @@ on principle, and it is only fair that you know which ones up front.
 
 ## What this project is
 
-One script and one file in your repo. It records the decisions that govern your code,
-surfaces them to an AI agent at the moment it edits a governed file, and when a
+A decision ledger that lives in your repo, with no server. It records the decisions that
+govern your code, surfaces them to an AI agent at the moment it edits a governed file, and when a
 decision is reversed it names exactly which files rested on the old one.
 
 Read **[VISION.md](VISION.md)** first. It contains the invariants, and the honest list
@@ -15,12 +15,13 @@ of what the tool does not do.
 
 ## The shape of the project (and why)
 
-- **One file: `trailstone.mjs`.** The CLI, the staleness engine, all four Claude Code
-  hooks, the installer, the capture judge, and the test suite live in it. This is not
-  an accident and not technical debt — a tool that installs itself into everyone's
-  prompt path must be auditable in one sitting.
-- **Zero dependencies.** Node standard library only. `npx trailstone` must work on a
-  machine with nothing installed.
+- **Small enough to audit.** A tool that installs itself into everyone's prompt path must
+  be readable in one sitting. Today the CLI, the staleness engine, the hooks, the
+  installer, the capture judge and the test suite all live in `trailstone.mjs`. That is
+  the default, not a rule: split it when there is a real need, and say what the need is
+  in the PR.
+- **Zero dependencies, no build step.** Node standard library only. `npx trailstone` must
+  work on a machine with nothing installed but Node.
 - **No server, no account, no telemetry.** Nothing leaves your machine except the
   optional capture judge (see [SECURITY.md](SECURITY.md)).
 
